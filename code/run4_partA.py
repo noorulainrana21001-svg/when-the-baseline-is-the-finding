@@ -1,0 +1,449 @@
+"""Part A1: PennyLane vs Qiskit controlled benchmark, text domain, PLS8, 400 rows.
+
+Circuit (identical in both frameworks): 8 qubits, L=2, angle encoding with
+data re-uploading. Per layer: RX(x_i) on each wire, then Rot(phi,theta,omega)
+on each wire, then a CNOT ring (i, i+1 mod 8). Readout: Pauli-Z expectation
+on each wire into Linear(8, 1).
+  - PennyLane: qml.Rot = RZ(phi) RY(theta) RZ(omega) (verified 1.1e-16).
+  - Qiskit:   rz(phi) ry(theta) rz(omega) per wire, rx for encoding, cx ring.
+Training: lr 0.03, batch 32, Adam, BCEWithLogitsLoss, max 100 epochs,
+patience 10 on validation loss, restore best-validation state.
+Features: PLS8, clip [-3,3] -> [0, pi]. Grouped splits 60/15/25, test 5000
+stratified, balanced train n=400 (200/class). Seeds 0-4.
+Gradients: PennyLane adjoint, Qiskit parameter-shift (qml 0.9.1 has no
+adjoint estimator gradient). Parameter-shift is exact for Pauli rotations,
+so the difference is cost, not correctness.
+
+Usage:
+  python run4_partA.py --verify-only     # statevector equivalence check only
+  python run4_partA.py --smoke           # seed 0, max 3 epochs, both frameworks
+  python run4_partA.py --seeds 0 1       # full runs for given seeds
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+# Thread pinning MUST precede numpy/torch/pennylane imports: lightning.qubit
+# spawns OpenMP threads and torch spawns its own; on this 1.5-shared-CPU VM
+# (plus a sibling job) that thrashes catastrophically — a batch32 fwd+bwd
+# measured 2-45 s erratic without this, 0.33-0.60 s stable with OMP=1
+# (probe_pl2.py, 2026-12-03). Keep lightning.qubit per spec; fix threads.
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+           "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
+import numpy as np
+import pandas as pd
+import torch
+from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "code"))
+from run_improved import (balanced_sample, build_features, encode_features,
+                          load_data, make_splits)
+
+import pennylane as qml
+
+OUT_CSV = os.path.join(ROOT, "results", "run4_partA_vqc.csv")
+LOG = os.path.join(ROOT, "results", "run4_partA.log")
+
+N_QUBITS = 8
+L = 2
+LR = 0.03
+BATCH = 32
+MAX_EPOCHS = 100
+PATIENCE = 10
+SCALE = np.pi
+N_TRAIN = 400
+
+
+def log(msg):
+    line = f"{time.strftime('%H:%M:%S')} {msg}"
+    print(line, flush=True)
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+
+# ---------------------------------------------------------------- PennyLane
+def build_pl_net(seed):
+    torch.manual_seed(seed)
+    dev = qml.device("lightning.qubit", wires=N_QUBITS)
+
+    @qml.qnode(dev, interface="torch", diff_method="adjoint")
+    def circuit(inputs, weights):
+        for l in range(L):
+            qml.AngleEmbedding(inputs, wires=range(N_QUBITS), rotation="X")
+            qml.StronglyEntanglingLayers(weights[l:l + 1], wires=range(N_QUBITS))
+        return [qml.expval(qml.PauliZ(i)) for i in range(N_QUBITS)]
+
+    qlayer = qml.qnn.TorchLayer(circuit, {"weights": (L, N_QUBITS, 3)})
+
+    class VQCNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qlayer = qlayer
+            self.head = torch.nn.Linear(N_QUBITS, 1)
+
+        def forward(self, x):
+            return self.head(self.qlayer(x)).squeeze(-1)
+
+    return VQCNet()
+
+
+# ---------------------------------------------------------------- Qiskit
+def build_qiskit_circuit():
+    from qiskit import QuantumCircuit
+    from qiskit.circuit import Parameter
+
+    # NOTE (2026-12-03): Qiskit binds PUB parameter values positionally in
+    # `circuit.parameters` order, which is SORTED BY NAME, and EstimatorQNN
+    # concatenates values as [inputs..., weights...]. The names must therefore
+    # sort inputs-first: 'x*' < 'z*'. (With the original 'w*' weight names the
+    # order was [weights..., inputs...] and the QNN silently bound inputs to
+    # weight parameters and vice versa; verified by a 0.337 Z-expectation
+    # mismatch against the statevector.)
+    xs = [Parameter(f"x{i}") for i in range(N_QUBITS)]
+    ws = {}
+    for l in range(L):
+        for i in range(N_QUBITS):
+            for k in range(3):
+                ws[(l, i, k)] = Parameter(f"z{l}_{i}_{k}")
+    qc = QuantumCircuit(N_QUBITS)
+    for l in range(L):
+        for i in range(N_QUBITS):
+            qc.rx(xs[i], i)
+        for i in range(N_QUBITS):
+            qc.rz(ws[(l, i, 0)], i)
+            qc.ry(ws[(l, i, 1)], i)
+            qc.rz(ws[(l, i, 2)], i)
+        for i in range(N_QUBITS):
+            qc.cx(i, (i + 1) % N_QUBITS)
+    # flat weight order: l, i, k  == weights.reshape(-1)
+    w_flat = [ws[(l, i, k)] for l in range(L) for i in range(N_QUBITS) for k in range(3)]
+    return qc, xs, w_flat
+
+
+def build_qk_net(pl_state):
+    """Qiskit net with weights copied exactly from the PennyLane net's state."""
+    from qiskit_aer.primitives import EstimatorV2 as AerEstimator
+    from qiskit_machine_learning.gradients import ParamShiftEstimatorGradient
+    from qiskit_machine_learning.neural_networks import EstimatorQNN
+    from qiskit_machine_learning.connectors import TorchConnector
+    from qiskit.quantum_info import SparsePauliOp
+
+    qc, xs, w_flat = build_qiskit_circuit()
+    obs = []
+    for i in range(N_QUBITS):
+        # Qiskit Pauli string: leftmost char = highest qubit, so Z on qubit i
+        # sits at position N-1-i from the left.
+        obs.append(SparsePauliOp("I" * (N_QUBITS - 1 - i) + "Z" + "I" * i))
+    estimator = AerEstimator()
+    qnn = EstimatorQNN(
+        circuit=qc,
+        observables=obs,
+        input_params=xs,
+        weight_params=w_flat,
+        estimator=estimator,
+        # default_precision=0.0: exact statevector expectation values.
+        # The EstimatorQNN default 0.015625 makes Aer sample ~4096 shots,
+        # which corrupts the comparison (measured 3.2e-02 Z-error vs the
+        # statevector; with 0.0 the error is 2.2e-16). The synopsis protocol
+        # fixes a statevector simulator, so exact evaluation is required.
+        default_precision=0.0,
+        # qml 0.9.1 has no adjoint estimator gradient; ParamShift is the
+        # default and is exact for these Pauli rotations.
+        gradient=ParamShiftEstimatorGradient(estimator),
+    )
+    connector = TorchConnector(qnn)
+    # copy the PennyLane weights (flat l,i,k order) into the connector
+    w0 = pl_state["qlayer.weights"].detach().reshape(-1).numpy()
+    with torch.no_grad():
+        for name, p in connector.named_parameters():
+            if p.numel() == L * N_QUBITS * 3:
+                p.copy_(torch.tensor(w0, dtype=p.dtype))
+                log(f"    qiskit weights copied into param '{name}'")
+
+    class QKNet(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qlayer = connector
+            self.head = torch.nn.Linear(N_QUBITS, 1)
+
+        def forward(self, x):
+            return self.head(self.qlayer(x)).squeeze(-1)
+
+    net = QKNet()
+    with torch.no_grad():
+        net.head.weight.copy_(pl_state["head.weight"])
+        net.head.bias.copy_(pl_state["head.bias"])
+    return net
+
+
+# ---------------------------------------------------------------- equivalence
+def verify_equivalence(n_rows=5, seed=123):
+    """Compare the 8 Z-expectations of the PL and Qiskit circuits on random
+    inputs/weights. Uses statevector simulation on both sides."""
+    from qiskit.quantum_info import SparsePauliOp, Statevector
+
+    rng = np.random.RandomState(seed)
+    qc, xs, w_flat = build_qiskit_circuit()
+    dev = qml.device("default.qubit", wires=N_QUBITS)
+
+    @qml.qnode(dev, interface="numpy")
+    def pl_circuit(inputs, weights):
+        for l in range(L):
+            qml.AngleEmbedding(inputs, wires=range(N_QUBITS), rotation="X")
+            qml.StronglyEntanglingLayers(weights[l:l + 1], wires=range(N_QUBITS))
+        return [qml.expval(qml.PauliZ(i)) for i in range(N_QUBITS)]
+
+    max_diff = 0.0
+    for r in range(n_rows):
+        x = rng.uniform(0, np.pi, size=N_QUBITS)
+        w = rng.uniform(-np.pi, np.pi, size=(L, N_QUBITS, 3))
+        pl_out = np.array(pl_circuit(x, w), dtype=float)
+        bind = {xs[i]: float(x[i]) for i in range(N_QUBITS)}
+        bind.update({w_flat[l * N_QUBITS * 3 + i * 3 + k]: float(w[l, i, k])
+                     for l in range(L) for i in range(N_QUBITS) for k in range(3)})
+        sv = Statevector.from_instruction(qc.assign_parameters(bind))
+        qk_out = np.array([
+            float(sv.expectation_value(
+                SparsePauliOp("I" * (N_QUBITS - 1 - i) + "Z" + "I" * i)))
+            for i in range(N_QUBITS)])
+        d = float(np.max(np.abs(pl_out - qk_out)))
+        max_diff = max(max_diff, d)
+        log(f"  equiv row {r}: max|PL-QK| Z-exp = {d:.3e}")
+    log(f"EQUIVALENCE max abs diff over {n_rows} rows: {max_diff:.3e} "
+        f"(pass < 1e-6: {max_diff < 1e-6})")
+    return max_diff
+
+
+# ---------------------------------------------------------------- training
+def train_net(net, Xtr, ytr, Xval, yval, seed, max_epochs=MAX_EPOCHS,
+              ckpt_path=None):
+    """Identical loop for both frameworks. Returns (net, best_epoch, val_f1,
+    fit_s, epoch_times). Batch order is pre-seeded so both frameworks see
+    the exact same batches. Per-epoch checkpoint: saves model + optimizer +
+    batch-generator state + best state after every epoch, so a host restart
+    loses at most one epoch; resume restores all of it and continues the
+    loop exactly (same batches, same best-tracking). Set the env var
+    RUN4_STOP_AFTER_EPOCH=N to exit after epoch N (kill/resume test)."""
+    Xtr_e = encode_features(Xtr, SCALE)
+    Xval_e = encode_features(Xval, SCALE)
+    rng = np.random.RandomState(seed)
+    sub = np.concatenate([rng.choice(np.where(yval == c)[0],
+                                     size=min(100, (yval == c).sum()),
+                                     replace=False) for c in (0, 1)])
+    xvs = torch.tensor(Xval_e[sub])
+    yvs = torch.tensor(yval[sub], dtype=torch.float32)
+    opt = torch.optim.Adam(net.parameters(), lr=LR)
+    loss_fn = torch.nn.BCEWithLogitsLoss()
+    xt = torch.tensor(Xtr_e)
+    yt = torch.tensor(ytr, dtype=torch.float32)
+    xv = torch.tensor(Xval_e)
+    n = len(xt)
+    gen = torch.Generator().manual_seed(seed)
+    best_loss, best_state, best_epoch, bad = float("inf"), None, 0, 0
+    start_epoch = 1
+    if ckpt_path and os.path.exists(ckpt_path):
+        ck = torch.load(ckpt_path, weights_only=False)
+        net.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["opt"])
+        gen.set_state(ck["gen"])
+        best_loss, best_state = ck["best_loss"], ck["best_state"]
+        best_epoch, bad = ck["best_epoch"], ck["bad"]
+        start_epoch = ck["epoch"] + 1
+        log(f"    resumed from {ckpt_path}: epoch {ck['epoch']} "
+            f"best_epoch {best_epoch} best_loss {best_loss:.4f} bad {bad}")
+    stop_after = int(os.environ.get("RUN4_STOP_AFTER_EPOCH", "0") or 0)
+    epoch_times = []
+    t0 = time.time()
+    for epoch in range(start_epoch, max_epochs + 1):
+        te = time.time()
+        net.train()
+        perm = torch.randperm(n, generator=gen)
+        for i in range(0, n, BATCH):
+            b = perm[i:i + BATCH]
+            opt.zero_grad()
+            out = net(xt[b])
+            loss = loss_fn(out, yt[b])
+            loss.backward()
+            opt.step()
+        net.eval()
+        with torch.no_grad():
+            vloss = loss_fn(net(xvs), yvs).item()
+        epoch_times.append(time.time() - te)
+        if vloss < best_loss - 1e-6:
+            best_loss, best_epoch, bad = vloss, epoch, 0
+            best_state = {k: v.detach().clone() for k, v in net.state_dict().items()}
+        else:
+            bad += 1
+        if ckpt_path:
+            torch.save({"epoch": epoch, "model": net.state_dict(),
+                        "opt": opt.state_dict(), "gen": gen.get_state(),
+                        "best_loss": best_loss, "best_state": best_state,
+                        "best_epoch": best_epoch, "bad": bad}, ckpt_path)
+        log(f"    epoch {epoch}: val_loss {vloss:.4f} best {best_loss:.4f} "
+            f"(ep {best_epoch}) bad {bad} {epoch_times[-1]:.1f}s")
+        if stop_after and epoch >= stop_after:
+            log(f"    STOP_AFTER_EPOCH={stop_after}: exiting (kill test)")
+            os._exit(0)
+        if bad >= PATIENCE:
+            break
+    fit_s = time.time() - t0
+    net.load_state_dict(best_state)
+    net.eval()
+    with torch.no_grad():
+        vlogit = net(xv).numpy()
+    val_f1 = f1_score(yval, (vlogit > 0).astype(int), average="macro")
+    return net, best_epoch, val_f1, fit_s, epoch_times
+
+
+def evaluate(net, Xte, yte):
+    t0 = time.time()
+    with torch.no_grad():
+        tlogit = net(torch.tensor(encode_features(Xte, SCALE))).numpy()
+    infer_s = time.time() - t0
+    tpred = (tlogit > 0).astype(int)
+    m = {
+        "acc": accuracy_score(yte, tpred),
+        "macro_f1": f1_score(yte, tpred, average="macro"),
+        "auc": roc_auc_score(yte, 1 / (1 + np.exp(-tlogit))),
+    }
+    return m, tlogit, infer_s
+
+
+def already_done():
+    if not os.path.exists(OUT_CSV):
+        return set()
+    df = pd.read_csv(OUT_CSV)
+    return set(zip(df.seed, df.framework))
+
+
+def save_row(row):
+    pd.DataFrame([row]).to_csv(
+        OUT_CSV, mode="a", header=not os.path.exists(OUT_CSV), index=False)
+
+
+def run_seed(X, y, groups, seed, max_epochs=MAX_EPOCHS, do_pl=True, do_qiskit=True):
+    tr_idx, val_idx, test_idx = make_splits(y, groups, seed)
+    tr_s = balanced_sample(y, tr_idx, N_TRAIN // 2, seed)
+    X8, _ = build_features(X, y, tr_idx, "PLS8")
+    log(f"seed {seed}: train_pool {len(tr_idx)} val {len(val_idx)} "
+        f"test {len(test_idx)} sampled {len(tr_s)}")
+    done = already_done()
+    pl_logit = None
+
+    if do_pl and (seed, "PennyLane") not in done:
+        # PennyLane control
+        pl_net = build_pl_net(seed)
+        pl_state0 = {k: v.detach().clone() for k, v in pl_net.state_dict().items()}
+        ck = os.path.join(ROOT, "results", f"run4_partA_ckpt_PL_s{seed}.pt")
+        pl_net, pl_epoch, pl_val_f1, pl_fit, pl_ep = train_net(
+            pl_net, X8[tr_s], y[tr_s], X8[val_idx], y[val_idx], seed, max_epochs,
+            ckpt_path=ck)
+        pl_m, pl_logit, pl_infer = evaluate(pl_net, X8[test_idx], y[test_idx])
+        n_params = sum(p.numel() for p in pl_net.parameters())
+        log(f"  PL seed {seed}: macro_f1 {pl_m['macro_f1']:.4f} acc {pl_m['acc']:.4f} "
+            f"auc {pl_m['auc']:.4f} val_f1 {pl_val_f1:.4f} epoch {pl_epoch} "
+            f"fit {pl_fit:.1f}s ({np.mean(pl_ep):.2f}s/ep) infer {pl_infer:.1f}s")
+        save_row({"seed": seed, "framework": "PennyLane", "n_train": N_TRAIN,
+                  "macro_f1": pl_m["macro_f1"], "acc": pl_m["acc"], "auc": pl_m["auc"],
+                  "val_f1": pl_val_f1, "fit_s": round(pl_fit, 1), "infer_s": round(pl_infer, 1),
+                  "gradient_method": "adjoint", "max_logit_diff": "",
+                  "params": n_params})
+        np.save(os.path.join(ROOT, "results",
+                             f"run4_partA_logits_PL_s{seed}.npy"), pl_logit)
+        if os.path.exists(ck):
+            os.remove(ck)
+    elif do_pl:
+        log(f"  PL seed {seed} already done, skipping")
+        f = os.path.join(ROOT, "results", f"run4_partA_logits_PL_s{seed}.npy")
+        if os.path.exists(f):
+            pl_logit = np.load(f)
+        pl_state0 = None
+    else:
+        pl_state0 = None
+
+    if not do_qiskit:
+        return
+    if (seed, "Qiskit") in already_done():
+        log(f"  QK seed {seed} already done, skipping")
+        return
+    # Qiskit, same init weights and head as PennyLane's start. If the PL row
+    # was skipped (already done) and no start weights were captured, rebuild
+    # the PL net to recover them (deterministic from the seed).
+    if pl_state0 is None:
+        pl_state0 = {k: v.detach().clone()
+                     for k, v in build_pl_net(seed).state_dict().items()}
+    qk_net = build_qk_net(pl_state0)
+    ck = os.path.join(ROOT, "results", f"run4_partA_ckpt_QK_s{seed}.pt")
+    qk_net, qk_epoch, qk_val_f1, qk_fit, qk_ep = train_net(
+        qk_net, X8[tr_s], y[tr_s], X8[val_idx], y[val_idx], seed, max_epochs,
+        ckpt_path=ck)
+    qk_m, qk_logit, qk_infer = evaluate(qk_net, X8[test_idx], y[test_idx])
+    n_params = sum(p.numel() for p in qk_net.parameters())
+    if pl_logit is not None:
+        logit_diff = float(np.max(np.abs(pl_logit - qk_logit)))
+    else:
+        logit_diff = ""
+    log(f"  QK seed {seed}: macro_f1 {qk_m['macro_f1']:.4f} acc {qk_m['acc']:.4f} "
+        f"auc {qk_m['auc']:.4f} val_f1 {qk_val_f1:.4f} epoch {qk_epoch} "
+        f"fit {qk_fit:.1f}s ({np.mean(qk_ep):.2f}s/ep) infer {qk_infer:.1f}s "
+        f"max_logit_diff vs PL {logit_diff}")
+    save_row({"seed": seed, "framework": "Qiskit", "n_train": N_TRAIN,
+              "macro_f1": qk_m["macro_f1"], "acc": qk_m["acc"], "auc": qk_m["auc"],
+              "val_f1": qk_val_f1, "fit_s": round(qk_fit, 1), "infer_s": round(qk_infer, 1),
+              "gradient_method": "parameter-shift",
+              "max_logit_diff": round(logit_diff, 4) if logit_diff != "" else "",
+              "params": n_params})
+    np.save(os.path.join(ROOT, "results",
+                         f"run4_partA_logits_QK_s{seed}.npy"), qk_logit)
+    if os.path.exists(ck):
+        os.remove(ck)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--verify-only", action="store_true")
+    ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
+    ap.add_argument("--no-qiskit", action="store_true")
+    ap.add_argument("--no-pl", action="store_true")
+    args = ap.parse_args()
+    torch.set_num_threads(1)
+
+    max_diff = verify_equivalence()
+    if max_diff >= 1e-6:
+        log("EQUIVALENCE FAILED (>= 1e-6). NOT training.")
+        return
+    if args.verify_only:
+        return
+
+    X, y, groups, wc = load_data()
+    log(f"loaded emb {X.shape}, positives {(y == 1).sum()}, groups {len(set(groups))}")
+    done = already_done()
+    log(f"already done: {len(done)} rows in {OUT_CSV}")
+
+    if args.smoke:
+        run_seed(X, y, groups, 0, max_epochs=3, do_pl=not args.no_pl,
+                 do_qiskit=not args.no_qiskit)
+        log("SMOKE DONE")
+        return
+
+    for seed in args.seeds:
+        done = already_done()
+        want_pl = (not args.no_pl) and (seed, "PennyLane") not in done
+        want_qk = (not args.no_qiskit) and (seed, "Qiskit") not in done
+        if not want_pl and not want_qk:
+            log(f"seed {seed} both frameworks done, skipping")
+            continue
+        t0 = time.time()
+        run_seed(X, y, groups, seed, do_pl=want_pl, do_qiskit=want_qk)
+        log(f"seed {seed} done in {time.time() - t0:.0f}s")
+    log("ALL DONE")
+
+
+if __name__ == "__main__":
+    main()
