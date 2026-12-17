@@ -1,0 +1,8 @@
+setup,score_macro_f1,time_per_epoch,note
+quantum_kernel_tuned_controlled_subset,0.6710,,best tuned kernel
+logistic_regression_same_rows,0.7308,,classical rival
+kernel_pennylane_mean_5seeds,0.7047,,identical to Qiskit
+kernel_qiskit_mean_5seeds,0.7047,,per-seed diff 0.00; fit about 2-3x faster
+pennylane_vqc_adjoint,,about 5.7 s,controlled subset 400 train 5000 test PLS8
+qiskit_vqc_spsa,,about 40 s,same subset
+qiskit_vqc_parameter_shift,,about 21 min,same subset

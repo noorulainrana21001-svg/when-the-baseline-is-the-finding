@@ -1,0 +1,6 @@
+seed,hybrid_vqc_k8_ring_layernorm_L2,mlp_layernorm_own_tuning,paired_lead_points
+0,0.7957,0.7932,0.25
+1,0.8016,0.7991,0.25
+2,0.8008,0.7956,0.52
+3,0.7952,0.7949,0.03
+mean,0.7983,0.7957,0.26
