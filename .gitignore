@@ -1,0 +1,18 @@
+# data: never commit the corpus, embeddings, or metadata
+data/*
+!data/README.md
+*.npy
+*.parquet
+*.npz
+# checkpoints and logs
+*.pt
+*.pth
+*.ckpt
+ckpt*/
+*.log
+__pycache__/
+# environments
+.venv/
+venv/
+# local
+.DS_Store
